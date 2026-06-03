@@ -383,3 +383,112 @@ func TestProxyPagination(t *testing.T) {
 	assert.Equal(t, "U1", result[0].ID)
 	assert.Equal(t, "U2", result[1].ID)
 }
+
+func TestStateToAction(t *testing.T) {
+	tests := []struct {
+		state   string
+		want    string
+		wantErr bool
+	}{
+		{"acknowledged", "acknowledge", false},
+		{"unacknowledged", "unacknowledge", false},
+		{"resolved", "resolve", false},
+		{"unresolved", "unresolve", false},
+		{"new", "", true},
+		{"silenced", "", true},
+		{"invalid", "", true},
+		{"", "", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.state, func(t *testing.T) {
+			got, err := stateToAction(tt.state)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestProxyUpdateAlertGroup(t *testing.T) {
+	const alertGroupID = "AG456"
+
+	tests := []struct {
+		name           string
+		state          string
+		action         string
+		postStatusCode int
+		wantErr        bool
+	}{
+		{"acknowledge with 200", "acknowledged", "acknowledge", http.StatusOK, false},
+		{"acknowledge with 204", "acknowledged", "acknowledge", http.StatusNoContent, false},
+		{"resolve with 200", "resolved", "resolve", http.StatusOK, false},
+		{"unacknowledge with 200", "unacknowledged", "unacknowledge", http.StatusOK, false},
+		{"unresolve with 200", "unresolved", "unresolve", http.StatusOK, false},
+		{"invalid state", "new", "", 0, true},
+		{"server error", "acknowledged", "acknowledge", http.StatusInternalServerError, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.action == "" {
+				// invalid state: no server needed
+				ctx := mcpgrafana.WithGrafanaConfig(context.Background(), mcpgrafana.GrafanaConfig{
+					URL:         "http://localhost",
+					AccessToken: "test-access",
+					IDToken:     "test-id",
+				})
+				_, err := proxyUpdateAlertGroup(ctx, alertGroupID, tt.state)
+				assert.Error(t, err)
+				return
+			}
+
+			requestCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestCount++
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost {
+					assert.Contains(t, r.URL.Path, fmt.Sprintf("alertgroups/%s/%s/", alertGroupID, tt.action))
+					if tt.postStatusCode == http.StatusNoContent {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					w.WriteHeader(tt.postStatusCode)
+					if tt.postStatusCode != http.StatusOK {
+						_, _ = w.Write([]byte(`{"detail":"error"}`))
+					}
+					return
+				}
+				// GET request for the follow-up fetch
+				assert.Contains(t, r.URL.Path, fmt.Sprintf("alertgroups/%s/", alertGroupID))
+				_ = json.NewEncoder(w).Encode(onCallAlertGroupInternal{
+					PK:     alertGroupID,
+					Status: float64(1),
+					RenderForWeb: &renderForWeb{
+						Title: "Test Alert",
+					},
+				})
+			}))
+			defer srv.Close()
+
+			ctx := mcpgrafana.WithGrafanaConfig(context.Background(), mcpgrafana.GrafanaConfig{
+				URL:         srv.URL,
+				AccessToken: "test-access",
+				IDToken:     "test-id",
+			})
+
+			result, err := proxyUpdateAlertGroup(ctx, alertGroupID, tt.state)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, alertGroupID, result.ID)
+			assert.Equal(t, "acknowledged", result.State)
+			assert.Equal(t, "Test Alert", result.Title)
+		})
+	}
+}

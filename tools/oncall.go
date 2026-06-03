@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 
@@ -567,7 +568,67 @@ var GetAlertGroup = mcpgrafana.MustTool(
 	mcp.WithReadOnlyHintAnnotation(true),
 )
 
-func AddOnCallTools(mcp *server.MCPServer) {
+// stateToAction maps a user-facing state name to the OnCall API action path segment.
+func stateToAction(state string) (string, error) {
+	switch state {
+	case "acknowledged":
+		return "acknowledge", nil
+	case "unacknowledged":
+		return "unacknowledge", nil
+	case "resolved":
+		return "resolve", nil
+	case "unresolved":
+		return "unresolve", nil
+	default:
+		return "", fmt.Errorf("invalid state %q: must be one of acknowledged, unacknowledged, resolved, unresolved", state)
+	}
+}
+
+type UpdateAlertGroupParams struct {
+	AlertGroupID string `json:"alertGroupId" jsonschema:"required,description=The ID of the alert group to update"`
+	State        string `json:"state" jsonschema:"required,description=New state for the alert group. One of: acknowledged\\, unacknowledged\\, resolved\\, unresolved"`
+}
+
+func updateAlertGroup(ctx context.Context, args UpdateAlertGroupParams) (*OnCallAlertGroup, error) {
+	if useOncallProxy(ctx) {
+		return proxyUpdateAlertGroup(ctx, args.AlertGroupID, args.State)
+	}
+	return amixrUpdateAlertGroup(ctx, args.AlertGroupID, args.State)
+}
+
+func amixrUpdateAlertGroup(ctx context.Context, alertGroupID, state string) (*OnCallAlertGroup, error) {
+	client, err := oncallClientFromContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("getting OnCall client: %w", err)
+	}
+
+	action, err := stateToAction(state)
+	if err != nil {
+		return nil, err
+	}
+
+	path := fmt.Sprintf("alert_groups/%s/%s/", url.PathEscape(alertGroupID), action)
+	req, err := client.NewRequest("POST", path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating request: %w", err)
+	}
+
+	if _, err := client.Do(req, nil); err != nil {
+		return nil, fmt.Errorf("updating alert group %s: %w", alertGroupID, err)
+	}
+
+	return amixrGetAlertGroup(ctx, alertGroupID)
+}
+
+var UpdateAlertGroup = mcpgrafana.MustTool(
+	"update_alert_group",
+	"Update the state of a Grafana OnCall alert group. Use this to acknowledge an alert group (signal investigation started), unacknowledge it, resolve it (close out once fix is confirmed), or unresolve it. Returns the updated alert group.",
+	updateAlertGroup,
+	mcp.WithTitleAnnotation("Update IRM alert group"),
+	mcp.WithReadOnlyHintAnnotation(false),
+)
+
+func AddOnCallTools(mcp *server.MCPServer, enableWriteTools bool) {
 	ListOnCallSchedules.Register(mcp)
 	GetOnCallShift.Register(mcp)
 	GetCurrentOnCallUsers.Register(mcp)
@@ -575,6 +636,9 @@ func AddOnCallTools(mcp *server.MCPServer) {
 	ListOnCallUsers.Register(mcp)
 	ListAlertGroups.Register(mcp)
 	GetAlertGroup.Register(mcp)
+	if enableWriteTools {
+		UpdateAlertGroup.Register(mcp)
+	}
 }
 
 // helpers for converting amixr pointer types
